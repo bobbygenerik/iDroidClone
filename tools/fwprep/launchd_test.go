@@ -74,7 +74,9 @@ func TestDNSJob(t *testing.T) {
 	}
 	const service = "com.apple.dnssd.service"
 	const control = "com.apple.mDNSResponder.control"
-	mdns := map[string]any{"MachServices": map[string]any{service: true, control: true}}
+	listeners := map[string]any{"Listeners": map[string]any{
+		"SockFamily": "Unix", "SockPathName": "/var/run/mDNSResponder", "SockPathMode": uint64(438)}}
+	mdns := map[string]any{"MachServices": map[string]any{service: true, control: true}, "Sockets": listeners}
 	if err := writePlist(cache, map[string]any{"LaunchDaemons": map[string]any{mdnsJobKey: mdns}}); err != nil {
 		t.Fatal(err)
 	}
@@ -99,13 +101,24 @@ func TestDNSJob(t *testing.T) {
 			t.Fatal(err)
 		}
 		jobs := doc["LaunchDaemons"].(map[string]any)
-		services := jobs[mdnsJobKey].(map[string]any)["MachServices"].(map[string]any)
+		mdnsJob := jobs[mdnsJobKey].(map[string]any)
+		services := mdnsJob["MachServices"].(map[string]any)
 		job, ok := jobs[dnsJobKey].(map[string]any)
 		if ok != installed || services[control] != true || (services[service] == true) == installed {
 			t.Fatalf("installed=%t: DNS job %#v, mDNS services %#v", installed, job, services)
 		}
-		if installed && job["MachServices"].(map[string]any)[service] != true {
-			t.Fatal("bridge did not claim DNS-SD")
+		if (mdnsJob["Sockets"] != nil) == installed {
+			t.Fatalf("installed=%t: mDNSResponder's sockets %#v", installed, mdnsJob["Sockets"])
+		}
+		if installed {
+			if job["MachServices"].(map[string]any)[service] != true {
+				t.Fatal("bridge did not claim DNS-SD")
+			}
+			if !reflect.DeepEqual(job["Sockets"], listeners) {
+				t.Fatalf("bridge did not claim mDNSResponder's socket: %#v", job["Sockets"])
+			}
+		} else if !reflect.DeepEqual(mdnsJob["Sockets"], listeners) {
+			t.Fatalf("mDNSResponder's socket not given back: %#v", mdnsJob["Sockets"])
 		}
 	}
 }

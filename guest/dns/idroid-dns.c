@@ -1,12 +1,15 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-// DNS-SD getaddrinfo requests from Network.framework. The Android resolver uses
-// the active network's DNS settings, including Private DNS.
+// DNS-SD getaddrinfo requests from Network.framework, and (dnssd-socket.c) Libinfo's on
+// mDNSResponder's socket. The Android resolver uses the active network's DNS settings,
+// including Private DNS.
 #include <dispatch/dispatch.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/sysctl.h>
 #include <xpc/xpc.h>
+
+#include "dnssd-socket.h"
 
 extern xpc_connection_t mach_listener(const char*, dispatch_queue_t, uint64_t)
     __asm__("_xpc_connection_create_mach_service");
@@ -25,6 +28,7 @@ int main(void) {
     xpc_connection_resume(peer);
   });
   xpc_connection_resume(listener);
+  dnssd_socket_start();
   dispatch_main();
 }
 

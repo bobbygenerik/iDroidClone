@@ -430,6 +430,10 @@ const installerJobKey = "/System/Library/LaunchDaemons/dev.idroid.installd.plist
 const dnsJobKey = "/System/Library/LaunchDaemons/dev.idroid.dns.plist"
 const mdnsJobKey = "/System/Library/LaunchDaemons/com.apple.mDNSResponder.plist"
 
+// The DNS bridge's job from when it took getaddrinfo's socket as well: the app looks for
+// this argument in the cache to tell that job from an older one (GuestFiles.daemonJobs).
+const dnsSocketArg = "--dnssd-socket"
+
 func installerJob() map[string]any {
 	return map[string]any{
 		"Label":            "dev.idroid.installd",
@@ -467,19 +471,37 @@ func ensureOwnJobs(root string) error {
 	services, _ := mdns["MachServices"].(map[string]any)
 	const service = "com.apple.dnssd.service"
 	_, err = os.Stat(filepath.Join(root, "usr/libexec/idroid-dns"))
+	oldJob, _ := lds[dnsJobKey].(map[string]any)
 	if err == nil && services != nil {
 		job := map[string]any{
 			"Label":            "dev.idroid.dns",
-			"ProgramArguments": []any{"/usr/libexec/idroid-dns"},
+			"ProgramArguments": []any{"/usr/libexec/idroid-dns", dnsSocketArg},
 			"UserName":         "mobile",
 			"MachServices":     map[string]any{service: true},
+			// It keeps /var/run/mDNSResponder its own (getaddrinfo's DNS-SD socket), so it
+			// runs from the start rather than on demand.
+			"RunAtLoad": true,
+			"KeepAlive": true,
 		}
-		changed = changed || services[service] != nil || !reflect.DeepEqual(lds[dnsJobKey], job)
+		// getaddrinfo (Libinfo) asks over mDNSResponder's socket rather than the XPC
+		// service: the bridge takes that too, from the firmware's job or its own last one.
+		sockets := mdns["Sockets"]
+		if sockets == nil && oldJob != nil {
+			sockets = oldJob["Sockets"]
+		}
+		if sockets != nil {
+			job["Sockets"] = sockets
+		}
+		changed = changed || services[service] != nil || mdns["Sockets"] != nil || !reflect.DeepEqual(lds[dnsJobKey], job)
 		delete(services, service)
+		delete(mdns, "Sockets")
 		lds[dnsJobKey] = job
-	} else if os.IsNotExist(err) && lds[dnsJobKey] != nil && services != nil {
+	} else if os.IsNotExist(err) && oldJob != nil && services != nil {
 		delete(lds, dnsJobKey)
 		services[service] = true
+		if sockets := oldJob["Sockets"]; sockets != nil {
+			mdns["Sockets"] = sockets
+		}
 		changed = true
 	}
 	if !changed {
