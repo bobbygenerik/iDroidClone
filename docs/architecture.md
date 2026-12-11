@@ -109,14 +109,20 @@ benchmarking, and [docs/gpu/README.md](gpu/README.md) for driver workaround deep
 
 ## Guest networking
 
-Guest networking (`kernel/bsd_net.cpp`, `guest/dns/idroid-dns.c`) uses Android sockets and
+Guest networking (`kernel/bsd_net.cpp`, `guest/dns/`) uses Android sockets and
 the app's network access:
 
 - Outbound access is enabled by default for every guest app and background service,
   including daemons started before an app is opened.
-- The optional `idroid-dns` daemon answers `Network.framework` address lookups through
-  Android's resolver (IPv4 only). `Network.framework` sees a single interface; network
-  changes are not signalled yet.
+- Local (`PF_LOCAL`) sockets are host Unix sockets at the guest path's place under the root;
+  `SCM_RIGHTS` passes descriptors between guest processes.
+- The optional `idroid-dns` daemon answers address lookups through Android's resolver (IPv4
+  only; AAAA is answered "no such record" at once): `Network.framework`'s on the
+  `com.apple.dnssd.service` XPC service (`idroid-dns.c`), and Libinfo's (`getaddrinfo`,
+  `gethostbyname`, `CFHost`) on mDNSResponder's socket `/var/run/mDNSResponder`
+  (`dnssd-socket.c`), which `fwprep` moves from mDNSResponder's launchd job to
+  `dev.idroid.dns`. `Network.framework` sees a single interface; network changes are not
+  signalled yet, and a route seen in the last five seconds still counts as up.
 - Listening sockets accept connections from the device itself only (loopback), so firmware
   services that bind every interface (`lockdownd`, remote pairing) are not exposed on the
   Android device's network.
@@ -155,7 +161,7 @@ the app's network access:
 | `tools/fwprep/` | firmware preparation (Go), on device and host alike: AEA/APFS extraction, shared cache (`cache.go`), IOKit registry (`registry.go`), Data volume (`data.go`), launchd job cache (`launchd.go`); built by `scripts/build-fwprep.sh` |
 | `tools/` | `panel.py` (panel and audio link client), `display-relay.c`, `gen_logo.py`, `gen_mig_names.py`, `gen_trap_names.py` |
 | `guest/audio/` | speaker driver loaded by iOS's audio server (built with the iOS SDK, `arm64e`) |
-| `guest/dns/` | IPv4 DNS bridge daemon (`idroid-dns`) for `Network.framework` (`scripts/build-dns.sh`) |
+| `guest/dns/` | IPv4 DNS bridge daemon (`idroid-dns`) for `Network.framework` and `getaddrinfo` (`scripts/build-dns.sh`) |
 | `guest/installer/` | IPA installer daemon inside iOS (`scripts/build-installer.sh`) |
 | `gpu/` | hardware rendering: `gpu-host`, patches to `reims-vgpu` and `metal2vulkan`, Metal bundle compat stubs, device records, tests & perf scripts ([gpu/README.md](../gpu/README.md)) |
 | `app/` | the Android app (`dev.idroid.panel`, plain Java + JNI) |
