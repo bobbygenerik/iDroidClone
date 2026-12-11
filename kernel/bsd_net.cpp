@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-// Darwin Internet sockets and Network.framework's network path queries.
+// Darwin Internet and local (Unix-domain) sockets, and Network.framework's network path queries.
 #include <arpa/inet.h>
 #include <fcntl.h>
 #include <netinet/tcp.h>
@@ -12,8 +12,10 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cstddef>
 #include <cstdio>
 #include <cstring>
+#include <ctime>
 #include <string_view>
 
 #include "darwin.h"
@@ -21,6 +23,7 @@
 #include "kevent.h"
 #include "log.h"
 #include "memobj.h"
+#include "path.h"
 #include "trap.h"
 #include "vm.h"
 
@@ -71,7 +74,12 @@ bool fill_random(uint8_t* dst, size_t n) {
   return true;
 }
 
-// IPv4 and IPv6 have the same layout after Darwin's length and family bytes.
+// Darwin's sockaddr_un: sun_len, sun_family (AF_LOCAL = 1), then a 104-byte path.
+constexpr size_t kDarwinSunPath = 104;
+constexpr size_t kDarwinSunSize = 2 + kDarwinSunPath;
+
+// IPv4 and IPv6 have the same layout after Darwin's length and family bytes. A local
+// address names a guest path, which becomes the host path under the root.
 struct Address {
   sockaddr_storage storage{};
   socklen_t len = sizeof storage;
@@ -82,6 +90,7 @@ struct Address {
     if (size < 2) return d::EINVAL_;
     if (!vm::range_in_guest(addr, size)) return d::EFAULT_;
     auto* src = gp<uint8_t>(addr);
+    if (src[1] == 1) return read_local(src, size);
     int family = src[1] == 2 ? AF_INET : src[1] == 30 ? AF_INET6 : AF_UNSPEC;
     if (!family) return d::EAFNOSUPPORT_;
     len = family == AF_INET ? sizeof(sockaddr_in) : sizeof(sockaddr_in6);
@@ -91,7 +100,58 @@ struct Address {
     return 0;
   }
 
+  int read_local(const uint8_t* src, uint32_t size) {
+    char guest[kDarwinSunPath + 1] = {};
+    size_t n = std::min<size_t>(size, kDarwinSunSize) - 2;
+    memcpy(guest, src + 2, n);
+    auto* un = reinterpret_cast<sockaddr_un*>(&storage);
+    memset(un, 0, sizeof *un);
+    un->sun_family = AF_UNIX;
+    if (!guest[0]) {  // unnamed
+      len = offsetof(sockaddr_un, sun_path);
+      return 0;
+    }
+    char host_path[path::kMax];
+    if (int e = path::resolve(guest, false, host_path)) return e;
+    size_t hn = strlen(host_path);
+    if (hn >= sizeof un->sun_path) {
+      ILOG(kMissing, "local socket path too long on the host (%zu): %s", hn, host_path);
+      return d::ENAMETOOLONG_;
+    }
+    memcpy(un->sun_path, host_path, hn + 1);
+    len = static_cast<socklen_t>(offsetof(sockaddr_un, sun_path) + hn + 1);
+    return 0;
+  }
+
+  // A host path under the root reads back as its guest path; any other as unnamed.
+  void write_local(void* dst, uint32_t* size) {
+    uint8_t out[kDarwinSunSize] = {};
+    out[1] = 1;
+    const auto* un = reinterpret_cast<const sockaddr_un*>(&storage);
+    size_t used = 2;
+    if (len > offsetof(sockaddr_un, sun_path) && un->sun_path[0]) {
+      const char* hp = un->sun_path;
+      size_t root_len = path::root_len();
+      if (!strncmp(hp, path::root(), root_len) && hp[root_len] == '/') {
+        size_t gn = strnlen(hp + root_len, sizeof un->sun_path - root_len);
+        if (gn < kDarwinSunPath) {
+          memcpy(out + 2, hp + root_len, gn);
+          used = 2 + gn + 1;
+        }
+      }
+    }
+    // Darwin reports at least the 16 bytes of a struct sockaddr.
+    used = std::max<size_t>(used, 16);
+    out[0] = static_cast<uint8_t>(used);
+    memcpy(dst, out, std::min<size_t>(*size, used));
+    *size = static_cast<uint32_t>(used);
+  }
+
   void write(void* dst, uint32_t* size) {
+    if (storage.ss_family == AF_UNIX) {
+      write_local(dst, size);
+      return;
+    }
     if (storage.ss_family != AF_INET && storage.ss_family != AF_INET6) {
       *size = 0;
       return;
@@ -110,8 +170,79 @@ int message_flags(uint32_t flags) {
          ((flags & 0x80) ? MSG_DONTWAIT : 0);
 }
 
+// Darwin's cmsghdr is 12 bytes (32-bit length, level, type) with 4-byte alignment; Linux's
+// has a 64-bit length. Only SCM_RIGHTS (SOL_SOCKET 0xffff, type 1 on Darwin) crosses: a
+// guest descriptor is the host descriptor of the same number.
+constexpr size_t kDarwinCmsgHeader = 12;
+constexpr int kDarwinSolSocket = 0xffff;
+constexpr int kDarwinScmRights = 1;
+constexpr uint32_t kDarwinMsgCtrunc = 0x20;
+constexpr size_t kMaxPassedFds = 64;
+
+size_t darwin_cmsg_align(size_t n) { return (n + 3) & ~size_t{3}; }
+
+// Reads the guest's control messages into fds; returns 0 or a Darwin errno.
+int read_rights(uint64_t control, uint32_t control_len, int* fds, size_t* count) {
+  *count = 0;
+  if (!vm::range_in_guest(control, control_len)) return d::EFAULT_;
+  const auto* base = gp<uint8_t>(control);
+  size_t off = 0;
+  while (off + kDarwinCmsgHeader <= control_len) {
+    uint32_t len;
+    int32_t level, type;
+    memcpy(&len, base + off, 4);
+    memcpy(&level, base + off + 4, 4);
+    memcpy(&type, base + off + 8, 4);
+    if (len < kDarwinCmsgHeader || off + len > control_len) return d::EINVAL_;
+    if (level != kDarwinSolSocket || type != kDarwinScmRights) {
+      ILOG(kMissing, "sendmsg: control message level %d type %d", level, type);
+      return d::ENOTSUP_;
+    }
+    size_t n = (len - kDarwinCmsgHeader) / sizeof(int);
+    if (*count + n > kMaxPassedFds) return d::err(ETOOMANYREFS);
+    memcpy(fds + *count, base + off + kDarwinCmsgHeader, n * sizeof(int));
+    *count += n;
+    off += darwin_cmsg_align(len);
+  }
+  return 0;
+}
+
+// Writes the descriptors received in msg to the guest's control buffer as one Darwin
+// SCM_RIGHTS message; those that do not fit are closed and MSG_CTRUNC is reported.
+uint32_t write_rights(msghdr& msg, uint64_t control, uint32_t control_cap, bool* truncated) {
+  int fds[kMaxPassedFds];
+  size_t count = 0;
+  for (cmsghdr* c = CMSG_FIRSTHDR(&msg); c; c = CMSG_NXTHDR(&msg, c)) {
+    if (c->cmsg_level != SOL_SOCKET || c->cmsg_type != SCM_RIGHTS) continue;
+    size_t n = (c->cmsg_len - CMSG_LEN(0)) / sizeof(int);
+    for (size_t i = 0; i < n; ++i) {
+      int got;
+      memcpy(&got, CMSG_DATA(c) + i * sizeof(int), sizeof got);
+      if (count < kMaxPassedFds) fds[count++] = got;
+      else { close(got); *truncated = true; }
+    }
+  }
+  if (!count) return 0;
+  size_t fit = 0;
+  if (control && control_cap >= kDarwinCmsgHeader + sizeof(int) &&
+      vm::range_in_guest(control, control_cap))
+    fit = std::min(count, (control_cap - kDarwinCmsgHeader) / sizeof(int));
+  for (size_t i = fit; i < count; ++i) close(fds[i]);
+  if (fit < count) *truncated = true;
+  if (!fit) return 0;
+  for (size_t i = 0; i < fit; ++i) set_inert_ctl(fds[i], false);
+  auto* out = gp<uint8_t>(control);
+  uint32_t len = static_cast<uint32_t>(kDarwinCmsgHeader + fit * sizeof(int));
+  int32_t level = kDarwinSolSocket, type = kDarwinScmRights;
+  memcpy(out, &len, 4);
+  memcpy(out + 4, &level, 4);
+  memcpy(out + 8, &type, 4);
+  memcpy(out + kDarwinCmsgHeader, fds, fit * sizeof(int));
+  return std::min<uint32_t>(control_cap, static_cast<uint32_t>(darwin_cmsg_align(len)));
+}
+
 // Darwin's msghdr has 32-bit vector and control lengths. The iovec array
-// itself has the native arm64 layout. No Darwin control messages pass to Linux.
+// itself has the native arm64 layout. Of the control messages, SCM_RIGHTS crosses.
 Sys socket_message(int fd, uint64_t addr, int flags, bool receive) {
   struct Header {
     uint64_t name;
@@ -140,17 +271,36 @@ Sys socket_message(int fd, uint64_t addr, int flags, bool receive) {
   Address peer;
   if (h.name) {
     if (receive) {
-      if (!vm::range_in_guest(h.name, std::min(h.name_len, 28u))) return Sys::fail(d::EFAULT_);
+      if (!vm::range_in_guest(h.name, std::min(h.name_len, uint32_t(kDarwinSunSize)))) return Sys::fail(d::EFAULT_);
     } else if (int e = peer.read(h.name, h.name_len)) {
       return Sys::fail(e);
     }
     msg.msg_name = peer.ptr();
     msg.msg_namelen = peer.len;
   }
+  alignas(cmsghdr) char control[CMSG_SPACE(kMaxPassedFds * sizeof(int))];
   if (!receive) {
-    if (h.control_len) return Sys::fail(d::ENOTSUP_);
+    if (h.control_len) {
+      int fds[kMaxPassedFds];
+      size_t count = 0;
+      if (int e = read_rights(h.control, h.control_len, fds, &count)) return Sys::fail(e);
+      if (count) {
+        msg.msg_control = control;
+        msg.msg_controllen = CMSG_SPACE(count * sizeof(int));
+        memset(control, 0, msg.msg_controllen);
+        cmsghdr* c = CMSG_FIRSTHDR(&msg);
+        c->cmsg_level = SOL_SOCKET;
+        c->cmsg_type = SCM_RIGHTS;
+        c->cmsg_len = CMSG_LEN(count * sizeof(int));
+        memcpy(CMSG_DATA(c), fds, count * sizeof(int));
+      }
+    }
     int sflags = flags | MSG_NOSIGNAL | (is_inert_ctl(fd) ? MSG_DONTWAIT : 0);
     return host(sendmsg(fd, &msg, sflags));
+  }
+  if (h.control && h.control_len) {
+    msg.msg_control = control;
+    msg.msg_controllen = sizeof control;
   }
   ssize_t r = recvmsg(fd, &msg, flags);
   if (r < 0 && errno == EFAULT) {
@@ -167,10 +317,12 @@ Sys socket_message(int fd, uint64_t addr, int flags, bool receive) {
     peer.len = msg.msg_namelen;
     peer.write(gp<void>(h.name), &h.name_len);
   }
-  h.control_len = 0;
+  bool truncated = (msg.msg_flags & MSG_CTRUNC) != 0;
+  h.control_len = msg.msg_control ? write_rights(msg, h.control, h.control_len, &truncated) : 0;
   h.flags = ((msg.msg_flags & MSG_OOB) ? 0x1u : 0u) |
             ((msg.msg_flags & MSG_EOR) ? 0x8u : 0u) |
-            ((msg.msg_flags & MSG_TRUNC) ? 0x10u : 0u);
+            ((msg.msg_flags & MSG_TRUNC) ? 0x10u : 0u) |
+            (truncated ? kDarwinMsgCtrunc : 0u);
   return Sys::ok(r);
 }
 
@@ -180,6 +332,15 @@ Sys open_socket(int domain, int type, int protocol) {
         (protocol && protocol != IPPROTO_TCP && protocol != IPPROTO_UDP))
       return Sys::fail(d::EPROTONOSUPPORT_);
     int fd = socket(domain == 2 ? AF_INET : AF_INET6, type, protocol);
+    if (fd >= 0) set_inert_ctl(fd, false);
+    return host(fd);
+  }
+  // PF_LOCAL: a guest path names it (Address::read_local), e.g. /var/run/mDNSResponder,
+  // which getaddrinfo's DNS-SD client connects to.
+  if (domain == 1) {
+    if ((type != SOCK_STREAM && type != SOCK_DGRAM && type != SOCK_SEQPACKET) || protocol)
+      return Sys::fail(d::EPROTONOSUPPORT_);
+    int fd = socket(AF_UNIX, type, 0);
     if (fd >= 0) set_inert_ctl(fd, false);
     return host(fd);
   }
@@ -231,7 +392,7 @@ Sys listen_socket(int fd, int backlog) {
 
 // (fd, sockaddr* peer, socklen_t* len)
 Sys accept_socket(int fd, uint64_t dst, uint64_t len) {
-  if (dst && (!vm::range_in_guest(len, 4) || !vm::range_in_guest(dst, std::min(*gp<uint32_t>(len), 28u))))
+  if (dst && (!vm::range_in_guest(len, 4) || !vm::range_in_guest(dst, std::min(*gp<uint32_t>(len), uint32_t(kDarwinSunSize)))))
     return Sys::fail(d::EFAULT_);
   Address peer;
   int conn = accept(fd, peer.ptr(), &peer.len);
@@ -369,7 +530,7 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
 }
 
 // A UDP connect selects a route without sending any packets.
-bool ipv4_route() {
+bool route_probe() {
   int fd = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
   if (fd < 0) return false;
   sockaddr_in dst{};
@@ -379,6 +540,24 @@ bool ipv4_route() {
   bool ok = connect(fd, reinterpret_cast<sockaddr*>(&dst), sizeof dst) == 0;
   close(fd);
   return ok;
+}
+
+// Network.framework asks for the path on every new connection. One failed probe while
+// Android switches or briefly re-evaluates its default network made the path flap between
+// satisfied and unsatisfied (#210), and apps that check reachability first showed "offline".
+// A route seen in the last few seconds still counts.
+bool ipv4_route() {
+  constexpr int64_t kGraceNs = 5'000'000'000;
+  static std::atomic<int64_t> last_up{0};
+  timespec ts;
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  int64_t now = int64_t(ts.tv_sec) * 1'000'000'000 + ts.tv_nsec;
+  if (route_probe()) {
+    last_up.store(now, std::memory_order_relaxed);
+    return true;
+  }
+  int64_t seen = last_up.load(std::memory_order_relaxed);
+  return seen && now - seen < kGraceNs;
 }
 
 Sys necp_action(const uint64_t* a) {
@@ -543,7 +722,7 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
       bool recv = n == B_recvfrom || n == B_recvfrom_nocancel;
       uint64_t dst = a[recv ? 4 : 1], len = a[recv ? 5 : 2];
       if ((!recv || dst) && (!vm::range_in_guest(len, 4) ||
-          !vm::range_in_guest(dst, std::min(*gp<uint32_t>(len), 28u)))) {
+          !vm::range_in_guest(dst, std::min(*gp<uint32_t>(len), uint32_t(kDarwinSunSize))))) {
         *out = Sys::fail(d::EFAULT_);
         return true;
       }
